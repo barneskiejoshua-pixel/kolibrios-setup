@@ -1,0 +1,5 @@
+use_shadow = ON
+use_colors = ON
+screen_color = (WHITE,BLUE,ON)
+title_color = (BLUE,WHITE,OFF)
+button_active_color = (WHITE,BLUE,ON)

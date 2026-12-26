@@ -8,6 +8,7 @@
 ;;  based on i8254x.asm from baremetal os                          ;;
 ;;                                                                 ;;
 ;;    Written by hidnplayr (hidnplayr@gmail.com)                   ;;
+;;    Modified 2026-12-25 for kolibrios-setup: I219-LM (8086:15E3)  ;;
 ;;                                                                 ;;
 ;;          GNU GENERAL PUBLIC LICENSE                             ;;
 ;;             Version 2, June 1991                                ;;
@@ -31,6 +32,9 @@ entry START
         RX_RING_SIZE            = 64             ; Must be a power of 2, and minimum 8
         TX_RING_SIZE            = 64             ; Must be a power of 2, and minimum 8
 
+; PCH_ID and NO_IRQ come from the fasm command line, see build-drivers.sh.
+; PCH_ID = PCI id that gets the I219 setup and polling, NO_IRQ = 1 only for tests.
+
 section '.flat' readable writable executable
 
 include '../proc32.inc'
@@ -38,6 +42,13 @@ include '../struct.inc'
 include '../macros.inc'
 include '../fdo.inc'
 include '../netdrv.inc'
+
+; I219 (PCH) extras, from Linux e1000e and iPXE intel.c
+REG_FEXTNVM11           = 0x5BBC
+FEXTNVM11_NO_MULR_FIX   = 0x00002000    ; avoids a datapath hang after reset
+REG_TXDCTL              = 0x3828
+REG_TARC0               = 0x3840
+CTRLEXT_DRV_LOAD        = 0x10000000    ; tells the management firmware that we own the port
 
 ; Register list
 REG_CTRL                = 0x0000 ; Control Register
@@ -271,6 +282,10 @@ struct  device          ETH_DEVICE
         pci_bus         dd ?
         pci_dev         dd ?
         irq_line        db ?
+        is_pch          db ?
+        irqs            dd ?    ; interrupts that were ours
+        polled          dd ?    ; packets the timer found
+        ticks           dd ?
 
         cur_rx          dd ?
         cur_tx          dd ?
@@ -419,6 +434,13 @@ proc service_proc stdcall, ioctl:dword
         test    eax, eax
         jnz     .destroy
 
+        cmp     [ebx + device.is_pch], 0
+        je      @f
+        push    ebx
+        invoke  TimerHS, 2, 2, poll, ebx                ; every 20 ms, in case the interrupt line is wrong
+        pop     ebx
+  @@:
+
         mov     [ebx + device.type], NET_TYPE_ETH
         invoke  NetRegDev
         cmp     eax, -1
@@ -490,8 +512,13 @@ probe:
 
 ; Make the device a bus master
         invoke  PciRead32, [ebx + device.pci_bus], [ebx + device.pci_dev], PCI_header00.command
-        or      al, PCI_CMD_MASTER
+        or      al, PCI_CMD_MASTER or PCI_CMD_MMIO
+        and     eax, 0xffff and not PCI_CMD_INTX_DISABLE        ; upper half is write-1-to-clear status
         invoke  PciWrite32, [ebx + device.pci_bus], [ebx + device.pci_dev], PCI_header00.command, eax
+
+        invoke  PciRead32, [ebx + device.pci_bus], [ebx + device.pci_dev], 0
+        cmp     eax, PCH_ID
+        sete    [ebx + device.is_pch]
 
         ; TODO: validate the device
 
@@ -513,6 +540,13 @@ reset_dontstart:
 
         mov     esi, [ebx + device.mmio_addr]
 
+        cmp     [ebx + device.is_pch], 0
+        je      @f
+        mov     dword[esi + REG_IMC], 0xffffffff
+        or      dword[esi + REG_FEXTNVM11], FEXTNVM11_NO_MULR_FIX
+        mov     dword[esi + REG_RCTL], 0                ; stop what the firmware left running
+        and     dword[esi + REG_TCTL], not TCTL_EN
+  @@:
         or      dword[esi + REG_CTRL], CTRL_RST         ; reset device
   .loop:
         push    esi
@@ -527,10 +561,18 @@ reset_dontstart:
         mov     eax, dword [esi + REG_ICR]              ; Clear any pending interrupts
         mov     dword[esi + REG_ITR], 0                 ; Disable interrupt throttling logic
 
+        cmp     [ebx + device.is_pch], 0
+        je      .old_chip
+        or      dword[esi + REG_FEXTNVM11], FEXTNVM11_NO_MULR_FIX
+        or      dword[esi + REG_CTRLEXT], CTRLEXT_DRV_LOAD or 1 shl 22
+        mov     dword[esi + REG_RDTR], 0
+        jmp     .pba_done                               ; keep the chip's own buffer split
+  .old_chip:
         mov     dword[esi + REG_PBA], 0x00000004        ; PBA: set the RX buffer size to 4KB (TX buffer is calculated as 64-RX buffer)
         mov     dword[esi + REG_RDTR], 0                ; RDTR: set no delay
 
         mov     dword[esi + REG_TXCW], 0x00008060       ; TXCW: TxConfigWord (Half/Full duplex, Next Page Reqest)
+  .pba_done:
 
         mov     eax, [esi + REG_CTRL]
         or      eax, 1 shl 6 + 1 shl 5
@@ -628,6 +670,11 @@ init_tx:
         mov     dword[esi + REG_TDLEN], RX_RING_SIZE*sizeof.TDESC       ; Transmit Descriptor Length
         mov     dword[esi + REG_TDH], 0                                 ; Transmit Descriptor Head
         mov     dword[esi + REG_TDT], 0                                 ; Transmit Descriptor Tail
+        cmp     [ebx + device.is_pch], 0
+        je      @f
+        or      dword[esi + REG_TXDCTL], 0x0141001F     ; write back each descriptor, bit 22 is required
+        or      dword[esi + REG_TARC0], 0x0D800000      ; bits 23, 24, 26, 27
+  @@:
         mov     dword[esi + REG_TCTL], 0x010400fa                       ; Enabled, Pad Short Packets, 15 retrys, 64-byte COLD, Re-transmit on Late Collision
         mov     dword[esi + REG_TIPG], 0x0060200A                       ; IPGT 10, IPGR1 8, IPGR2 6
 
@@ -653,7 +700,9 @@ start_i8254x:
         mov     [esi + REG_RADV], eax                   ; Clear the Receive Interrupt Absolute Delay Timer
         mov     [esi + REG_RSRPD], eax                  ; Clear the Receive Small Packet Detect Interrupt
 
+        if NO_IRQ = 0
         mov     dword[esi + REG_IMS], 0x1F6DC           ; Enable interrupt types
+        end if
         mov     eax, [esi + REG_ICR]                    ; Clear pending interrupts
 
         mov     [ebx + device.mtu], 1514
@@ -838,6 +887,7 @@ int_handler:
         test    eax, eax
         jz      .nothing
 
+        inc     [ebx + device.irqs]
         DEBUGF  1,"Status: %x\n", eax
 
 ;---------
@@ -846,17 +896,62 @@ int_handler:
         test    eax, ICR_RXDMT0 + ICR_RXT0
         jz      .no_rx
 
-        push    eax ebx
+        push    eax
+        call    rx_ring
+        pop     eax
+  .no_rx:
+
+;--------------
+; Link Changed?
+
+        test    eax, ICR_LSC
+        jz      .no_link
+
+        DEBUGF  2,"Link Changed\n"
+
+        call    link_status
+
+  .no_link:
+
+;---------------
+; Transmit done?
+
+        test    eax, ICR_TXDW
+        jz      .no_tx
+
+        DEBUGF  1,"Transmit done\n"
+
+;        call    clean_tx
+
+  .no_tx:
+
+        pop     edi esi ebx
+        xor     eax, eax
+        inc     eax
+        ret
+
+  .nothing:
+        pop     edi esi ebx
+        xor     eax, eax
+
+        ret
+
+
+
+; Hand all received packets to the kernel. In: ebx = device. Interrupts must be off.
+align 16
+rx_ring:
+        push    ebx
   .retaddr:
-        pop     ebx eax
+        pop     ebx
 ; Get last descriptor addr
         mov     esi, [ebx + device.cur_rx]
         shl     esi, 4                                  ; esi = esi * sizeof.RDESC
         lea     esi, [ebx + device.rx_desc + esi]
         cmp     byte[esi + RDESC.status_h], 0           ; Check status field
-        je      .no_rx
+        je      .done
 
-        push    eax ebx
+        push    ebx
         push    .retaddr
         movzx   ecx, word[esi + 8]                      ; Get the packet length
         DEBUGF  1,"got %u bytes\n", ecx
@@ -903,43 +998,49 @@ int_handler:
         and     [ebx + device.cur_rx], RX_RING_SIZE-1
 
         jmp     [EthInput]
-  .no_rx:
-
-;--------------
-; Link Changed?
-
-        test    eax, ICR_LSC
-        jz      .no_link
-
-        DEBUGF  2,"Link Changed\n"
-
-        call    link_status
-
-  .no_link:
-
-;---------------
-; Transmit done?
-
-        test    eax, ICR_TXDW
-        jz      .no_tx
-
-        DEBUGF  1,"Transmit done\n"
-
-;        call    clean_tx
-
-  .no_tx:
-
-        pop     edi esi ebx
-        xor     eax, eax
-        inc     eax
+  .done:
         ret
 
-  .nothing:
-        pop     edi esi ebx
-        xor     eax, eax
 
+; Timer callback (I219 only): receive without depending on interrupts, and log
+; the chip's state twice so that one look at the debug board shows what works.
+align 16
+proc poll stdcall uses ebx esi edi, dev:dword
+
+        mov     ebx, [dev]
+        pushfd
+        cli
+        mov     eax, [ebx + device.packets_rx]
+        sub     [ebx + device.polled], eax
+        call    rx_ring                                 ; destroys all but ebx
+        mov     eax, [ebx + device.packets_rx]
+        add     [ebx + device.polled], eax
+        popfd
+
+        inc     [ebx + device.ticks]
+        cmp     [ebx + device.ticks], 10*50
+        je      .report
+        cmp     [ebx + device.ticks], 40*50
+        je      .report
         ret
 
+  .report:
+        mov     esi, [ebx + device.mmio_addr]
+        mov     eax, [ebx + device.ticks]
+        xor     edx, edx
+        mov     ecx, 50
+        div     ecx
+        movzx   ecx, [ebx + device.irq_line]
+        DEBUGF  2,"%us: irq line %u, irqs %u, rx %u (polled %u), tx %u\n",\
+        eax, ecx, [ebx + device.irqs], [ebx + device.packets_rx], [ebx + device.polled], [ebx + device.packets_tx]
+        DEBUGF  2,"CTRL %x STATUS %x CTRLEXT %x PBA %x\n",\
+        [esi + REG_CTRL], [esi + REG_STATUS], [esi + REG_CTRLEXT], [esi + REG_PBA]
+        DEBUGF  2,"RCTL %x RDH %x RDT %x TCTL %x TDH %x TDT %x\n",\
+        [esi + REG_RCTL], [esi + REG_RDH], [esi + REG_RDT], [esi + REG_TCTL], [esi + REG_TDH], [esi + REG_TDT]
+        DEBUGF  2,"wire: good rx %u, good tx %u, missed %u, crc errors %u\n",\
+        [esi + 0x4074], [esi + 0x4080], [esi + 0x4010], [esi + 0x4000]
+        ret
+endp
 
 
 clean_tx:
